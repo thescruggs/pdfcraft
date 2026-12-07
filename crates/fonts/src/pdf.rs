@@ -89,10 +89,17 @@ fn style_from_name(name: &str) -> (bool, bool) {
     )
 }
 
+/// A CMap's text with every hex string and array bracket set apart by spaces, so splitting on
+/// whitespace gives one token each. Delimiters need no whitespace around them: Ghostscript (and
+/// so Bluebeam) writes `<01><01><0053>`.
+fn spaced_cmap(data: &[u8]) -> String {
+    String::from_utf8_lossy(data).replace('<', " <").replace('>', "> ").replace('[', " [ ").replace(']', " ] ")
+}
+
 /// Codespace ranges and CID mappings from an embedded CMap stream.
 #[allow(clippy::type_complexity)]
 fn parse_cmap(data: &[u8]) -> (Vec<(usize, Vec<u8>, Vec<u8>)>, Vec<(u32, u32, u32)>) {
-    let text = String::from_utf8_lossy(data);
+    let text = spaced_cmap(data);
     let toks: Vec<&str> = text.split_whitespace().collect();
     let (mut spaces, mut cids) = (Vec::new(), Vec::new());
     let mut i = 0;
@@ -378,9 +385,8 @@ fn utf16(b: &[u8]) -> String {
 
 /// `bfchar`/`bfrange` entries of a ToUnicode CMap.
 fn parse_to_unicode(data: &[u8], out: &mut HashMap<u32, String>) {
-    let text = String::from_utf8_lossy(data);
     // Tokenise, keeping arrays' brackets as tokens.
-    let spaced = text.replace('[', " [ ").replace(']', " ] ");
+    let spaced = spaced_cmap(data);
     let toks: Vec<&str> = spaced.split_whitespace().collect();
     let mut i = 0;
     while i < toks.len() {
@@ -582,6 +588,41 @@ mod tests {
         assert_eq!(m.decode(&[0, 0x24, 0, 0x25, 0, 3, 0, 0x30, 0, 0x31, 0, 0x10]), "AB Hié");
         assert_eq!(m.encode("Hi A").as_deref(), Some(&[0, 0x30, 0, 0x31, 0, 3, 0, 0x24][..]));
         assert_eq!(m.encode("Z"), None);
+    }
+
+    /// Ghostscript writes a subset font's codes from 1 up with no `/Encoding`, and its ToUnicode
+    /// entries with no whitespace between the hex strings; the text is only readable through them.
+    #[test]
+    fn to_unicode_entries_need_no_whitespace() {
+        let mut doc = Document::new_empty();
+        let cmap = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapType 2 def\n\
+            1 begincodespacerange\n<00><ff>\nendcodespacerange\n\
+            3 beginbfrange\n<01><01><0053>\n<02><02><0031>\n<09><09><0044>\nendbfrange\n\
+            1 beginbfchar\n<03><002d>\nendbfchar\n\
+            1 beginbfrange\n<04><05>[<0041><0042>]\nendbfrange\nendcmap\nend end";
+        let tu = doc.add(Object::Stream(Stream::from_raw(Dict::new(), cmap.to_vec())));
+        let f = font(
+            &mut doc,
+            vec![
+                ("Subtype", Object::name("TrueType")),
+                ("BaseFont", Object::name("RSEXKP+TrebuchetMS")),
+                ("FirstChar", Object::Int(1)),
+                ("LastChar", Object::Int(9)),
+                ("Widths", Object::Array(vec![Object::Int(500); 9])),
+                ("ToUnicode", Object::Ref(tu)),
+            ],
+        );
+        let m = Metrics::from_dict(&doc, &f);
+        assert_eq!(m.decode(&[9, 1, 2]), "DS1");
+        assert_eq!(m.decode(&[1, 2, 3, 4, 5]), "S1-AB");
+    }
+
+    /// The same goes for the codespace and CID ranges of an embedded CMap.
+    #[test]
+    fn cmap_ranges_need_no_whitespace() {
+        let (spaces, cids) = parse_cmap(b"1 begincodespacerange<0000><FFFF>endcodespacerange 1 begincidrange<0020><0022>5 endcidrange");
+        assert_eq!(spaces, vec![(2, vec![0, 0], vec![0xFF, 0xFF])]);
+        assert_eq!(cids, vec![(0x20, 0x22, 5)]);
     }
 
     #[test]
